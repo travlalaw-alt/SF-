@@ -1,0 +1,6 @@
+{
+  "name": "استفسار — عرض بيانات ملف الإكسل",
+  "description": "تطبيق أندرويد ويب يعمل بدون إنترنت لعرض ملفات Excel وCSV والبحث فيها بسرعة عالية مع معالجة محلية بالكامل على جهازك.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

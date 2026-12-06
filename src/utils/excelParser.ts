@@ -1,0 +1,376 @@
+import * as XLSX from 'xlsx';
+
+export type ColumnKind = 'date' | 'amount' | 'general';
+export type CellValue = string | number | boolean | Date | null | undefined;
+
+export interface ParsedSheetView {
+  sheetName: string;
+  sheetNames: string[];
+  headers: string[];
+  rows: CellValue[][];
+  headerKinds: ColumnKind[];
+}
+
+export interface SummaryStat {
+  title: string;
+  total: number;
+  formattedTotal: string;
+}
+
+const groupedNumberFormat = new Intl.NumberFormat('en-US', {
+  maximumFractionDigits: 8,
+});
+
+const ungroupedNumberFormat = new Intl.NumberFormat('en-US', {
+  maximumFractionDigits: 8,
+  useGrouping: false,
+});
+
+export function formatNumber(value: number | string, useGrouping = true): string {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return String(value);
+  return (useGrouping ? groupedNumberFormat : ungroupedNumberFormat).format(num);
+}
+
+export function normalizeDigits(value: string): string {
+  return String(value)
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)));
+}
+
+export function detectColumnKind(header: unknown): ColumnKind {
+  const normalized = String(header ?? '')
+    .toLowerCase()
+    .normalize('NFKC')
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .trim();
+
+  if (/تاريخ|date|day|وقت|time/.test(normalized)) return 'date';
+  if (/ديون|دين|debt|(?:آخر|اخر)\s*(?:دفع|دفعة)|last\s+(?:payment|paid)/.test(normalized)) {
+    return 'amount';
+  }
+  return 'general';
+}
+
+export function formatExcelDate(value: CellValue): string {
+  if (value instanceof Date && !Number.isNaN(value.getTime())) {
+    return `${String(value.getDate()).padStart(2, '0')}/${String(value.getMonth() + 1).padStart(2, '0')}/${value.getFullYear()}`;
+  }
+
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const parsed = XLSX.SSF.parse_date_code(value);
+    if (parsed?.y && parsed?.m && parsed?.d) {
+      return `${String(parsed.d).padStart(2, '0')}/${String(parsed.m).padStart(2, '0')}/${parsed.y}`;
+    }
+  }
+
+  if (typeof value === 'string') {
+    const isoMatch = value.trim().match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:\D.*)?$/);
+    if (isoMatch) {
+      return `${isoMatch[3].padStart(2, '0')}/${isoMatch[2].padStart(2, '0')}/${isoMatch[1]}`;
+    }
+    const dmyMatch = value.trim().match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/);
+    if (dmyMatch) {
+      return `${dmyMatch[1].padStart(2, '0')}/${dmyMatch[2].padStart(2, '0')}/${dmyMatch[3]}`;
+    }
+  }
+
+  return String(value ?? '');
+}
+
+export function formatCellDisplay(
+  value: CellValue,
+  header?: string,
+  kind?: ColumnKind
+): string {
+  if (value === null || value === undefined || value === '') return '—';
+
+  const resolvedKind = kind ?? detectColumnKind(header);
+  if (resolvedKind === 'date' || value instanceof Date) {
+    return formatExcelDate(value);
+  }
+
+  if (typeof value === 'number') {
+    return formatNumber(value, resolvedKind === 'amount');
+  }
+
+  if (typeof value === 'string') {
+    const normalized = normalizeDigits(value);
+    const trimmed = normalized.trim();
+    if (resolvedKind === 'amount') {
+      const numeric = trimmed.replace(/[,$\s]/g, '');
+      if (numeric && /^[-+]?\d+(\.\d+)?$/.test(numeric)) {
+        return formatNumber(Number(numeric), true);
+      }
+    }
+    return normalized;
+  }
+
+  return String(value);
+}
+
+export function buildSearchToken(value: CellValue, kind: ColumnKind): string {
+  if (value === null || value === undefined || value === '') return '';
+  if (kind === 'date') return `${String(value)} ${formatExcelDate(value)}`;
+  if (value instanceof Date) return formatExcelDate(value);
+
+  if (typeof value === 'number') {
+    const rawStr = String(value);
+    return kind === 'amount' ? `${rawStr} ${formatNumber(value, true)}` : rawStr;
+  }
+
+  const normalized = normalizeDigits(String(value));
+  if (kind === 'amount') {
+    const numeric = normalized.trim().replace(/[,$\s]/g, '');
+    if (numeric && /^[-+]?\d+(\.\d+)?$/.test(numeric)) {
+      return `${normalized} ${formatNumber(Number(numeric), true)}`;
+    }
+  }
+
+  return normalized;
+}
+
+function hasNonEmptyCell(row: CellValue[]): boolean {
+  for (let i = 0; i < row.length; i += 1) {
+    const cell = row[i];
+    if (cell !== '' && cell !== null && cell !== undefined) return true;
+  }
+  return false;
+}
+
+export function buildSearchIndex(rows: CellValue[][], headerKinds: ColumnKind[]): string[] {
+  const index = new Array<string>(rows.length);
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    let combined = '';
+    for (let j = 0; j < row.length; j += 1) {
+      const token = buildSearchToken(row[j], headerKinds[j] ?? 'general');
+      if (token) {
+        combined += ` ${token}`;
+      }
+    }
+    index[i] = combined.normalize('NFKC').toLowerCase();
+  }
+  return index;
+}
+
+export function extractSheetView(workbook: XLSX.WorkBook, sheetName: string): {
+  view: ParsedSheetView;
+  searchIndex: string[];
+} {
+  const sheet = workbook.Sheets[sheetName];
+  const rawRows = XLSX.utils.sheet_to_json<CellValue[]>(sheet, {
+    header: 1,
+    defval: '',
+    raw: true,
+    blankrows: false,
+  });
+
+  const sampleRows: CellValue[][] = [];
+  for (const row of rawRows) {
+    if (hasNonEmptyCell(row)) {
+      sampleRows.push(row);
+      if (sampleRows.length === 2) break;
+    }
+  }
+
+  let headers: string[] = [];
+  let rows: CellValue[][] = [];
+
+  if (sampleRows.length > 0) {
+    const columnCount = Math.max(sampleRows[0].length, sampleRows[1]?.length ?? 0);
+    headers = Array.from({length: columnCount}, (_, colIdx) => {
+      const cell = sampleRows[0]?.[colIdx];
+      return cell === '' || cell === null || cell === undefined
+        ? `عمود ${colIdx + 1}`
+        : String(cell);
+    });
+
+    let skippedHeader = false;
+    for (const row of rawRows) {
+      if (!hasNonEmptyCell(row)) continue;
+      if (!skippedHeader) {
+        skippedHeader = true;
+        continue;
+      }
+      if (row.length === columnCount) {
+        rows.push(row);
+      } else {
+        const padded = new Array<CellValue>(columnCount);
+        for (let i = 0; i < columnCount; i += 1) {
+          padded[i] = row[i] ?? '';
+        }
+        rows.push(padded);
+      }
+    }
+
+    if (
+      rows.length === 0 &&
+      sampleRows[0].some((cell) => typeof cell === 'number' || cell instanceof Date)
+    ) {
+      rows = [sampleRows[0]];
+      headers = headers.map((h, idx) => (/^عمود \d+$/.test(h) ? `حقل ${idx + 1}` : h));
+    }
+  }
+
+  const rawHeaderKinds = headers.map(detectColumnKind);
+  const cleaned = stripEmptyColumns(headers, rows, rawHeaderKinds);
+  const searchIndex = buildSearchIndex(cleaned.rows, cleaned.headerKinds);
+
+  return {
+    view: {
+      sheetName,
+      sheetNames: workbook.SheetNames,
+      headers: cleaned.headers,
+      rows: cleaned.rows,
+      headerKinds: cleaned.headerKinds,
+    },
+    searchIndex,
+  };
+}
+
+export function stripEmptyColumns(
+  headers: string[],
+  rows: CellValue[][],
+  headerKinds: ColumnKind[]
+): {
+  headers: string[];
+  rows: CellValue[][];
+  headerKinds: ColumnKind[];
+} {
+  if (headers.length === 0) {
+    return {headers, rows, headerKinds};
+  }
+
+  const keepIndices: number[] = [];
+
+  for (let colIdx = 0; colIdx < headers.length; colIdx += 1) {
+    if (rows.length === 0) {
+      const headerText = String(headers[colIdx] ?? '').trim();
+      if (headerText && !/^عمود \d+$/.test(headerText)) {
+        keepIndices.push(colIdx);
+      }
+      continue;
+    }
+
+    let hasValue = false;
+    for (let rowIdx = 0; rowIdx < rows.length; rowIdx += 1) {
+      const cell = rows[rowIdx]?.[colIdx];
+      if (cell !== '' && cell !== null && cell !== undefined) {
+        if (typeof cell !== 'string' || cell.trim() !== '') {
+          hasValue = true;
+          break;
+        }
+      }
+    }
+
+    if (hasValue) {
+      keepIndices.push(colIdx);
+    }
+  }
+
+  if (keepIndices.length === headers.length) {
+    return {headers, rows, headerKinds};
+  }
+
+  const nextHeaders = keepIndices.map((idx) => headers[idx]);
+  const nextKinds = keepIndices.map((idx) => headerKinds[idx] ?? detectColumnKind(headers[idx]));
+  const nextRows = rows.map((row) => keepIndices.map((idx) => row[idx] ?? ''));
+
+  return {
+    headers: nextHeaders,
+    rows: nextRows,
+    headerKinds: nextKinds,
+  };
+}
+
+export async function readFileAsArrayBuffer(file: File): Promise<ArrayBuffer> {
+  if (typeof file.arrayBuffer === 'function') {
+    try {
+      return await file.arrayBuffer();
+    } catch {
+      // Fallback to FileReader for older Android WebViews
+    }
+  }
+
+  return new Promise((resolve, reject) => {
+    if (typeof FileReader === 'undefined') {
+      reject(new Error('قراءة الملفات غير مدعومة في هذا المتصفح.'));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(reader.result);
+      } else {
+        reject(new Error('تعذر تحويل الملف إلى بيانات قابلة للقراءة.'));
+      }
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('تعذر قراءة الملف من هذا الجهاز.'));
+    reader.onabort = () => reject(new Error('أُلغيت قراءة الملف.'));
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+export function parseWorkbookBuffer(buffer: ArrayBuffer): XLSX.WorkBook {
+  const workbook = XLSX.read(buffer, {type: 'array', dense: true, WTF: false});
+  if (!workbook.SheetNames.length) {
+    throw new Error('الملف لا يحتوي على أوراق عمل قابلة للقراءة.');
+  }
+  return workbook;
+}
+
+export function findTitleColumnIndex(headers: string[]): number {
+  return headers.findIndex((h) =>
+    /^(?:الاسم|اسم العميل|اسم الزبون|name|customer name)$/i.test(String(h).trim())
+  );
+}
+
+const CURRENT_DEBT_PATTERN = /الديون\s*الحالية|current\s*debt/i;
+const FROZEN_DEBT_PATTERN = /الديون\s*المجمدة|الديون\s*المجمده|frozen\s*debt/i;
+
+export function isDebtHighlightColumn(header: string): boolean {
+  const normalized = String(header ?? '')
+    .normalize('NFKC')
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .trim();
+  return CURRENT_DEBT_PATTERN.test(normalized) || FROZEN_DEBT_PATTERN.test(normalized);
+}
+
+export function computeSummaryStats(
+  headers: string[],
+  rows: CellValue[][],
+  filteredIndices: number[]
+): SummaryStat[] {
+  const definitions = [
+    {title: 'الديون الحالية', pattern: CURRENT_DEBT_PATTERN},
+    {title: 'الديون المجمدة', pattern: FROZEN_DEBT_PATTERN},
+  ];
+
+  const stats: SummaryStat[] = [];
+  for (const def of definitions) {
+    const colIndex = headers.findIndex((h) => def.pattern.test(h));
+    if (colIndex < 0) continue;
+
+    let sum = 0;
+    for (let i = 0; i < filteredIndices.length; i += 1) {
+      const row = rows[filteredIndices[i]];
+      const raw = row?.[colIndex];
+      const num =
+        typeof raw === 'number'
+          ? raw
+          : Number(normalizeDigits(String(raw ?? '')).replace(/[,$\s]/g, ''));
+      if (Number.isFinite(num)) {
+        sum += num;
+      }
+    }
+
+    stats.push({
+      title: def.title,
+      total: sum,
+      formattedTotal: formatNumber(sum, true),
+    });
+  }
+
+  return stats;
+}
