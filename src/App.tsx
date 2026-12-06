@@ -137,9 +137,13 @@ export default function App() {
         );
 
         const buffer = await readFileAsArrayBuffer(file);
+        const detachedFile = new File([buffer], file.name, {
+          type: file.type || 'application/octet-stream',
+          lastModified: file.lastModified || Date.now(),
+        });
         const workbook = parseWorkbookBuffer(buffer);
         workbookRef.current = workbook;
-        currentFileRef.current = file;
+        currentFileRef.current = detachedFile;
 
         const chosenSheet =
           targetSheet && workbook.SheetNames.includes(targetSheet)
@@ -150,7 +154,7 @@ export default function App() {
         applyParsedView(view, nextIndex, file.name);
 
         try {
-          await saveLocalFile(file, view);
+          await saveLocalFile(detachedFile, view);
           showToast('تم حفظ الملف وبياناته المقروءة على هذا الجهاز للعودة السريعة.');
         } catch (saveErr) {
           console.warn('تعذر حفظ الملف على هذا الجهاز:', saveErr);
@@ -577,7 +581,7 @@ export default function App() {
             id="fileInput"
             className="visually-hidden"
             type="file"
-            accept=".xlsx,.xls,.csv"
+            accept={isIOS ? undefined : '.xlsx,.xls,.csv'}
             onChange={handleFileInputChange}
           />
         </div>

@@ -332,15 +332,31 @@ interface NativeAndroidBridge {
   sharePngBase64?: (name: string, base64Data: string) => void;
 }
 
+interface NativeIosBridge {
+  postMessage?: (payload: {action: 'save' | 'share'; filename: string; base64: string}) => void;
+}
+
 function getAndroidBridge(): NativeAndroidBridge | undefined {
   return (window as unknown as {AndroidBridge?: NativeAndroidBridge}).AndroidBridge;
 }
 
+function getIosBridge(): NativeIosBridge | undefined {
+  return (
+    window as unknown as {webkit?: {messageHandlers?: {iosBridge?: NativeIosBridge}}}
+  ).webkit?.messageHandlers?.iosBridge;
+}
+
 export function saveSnapshotPng(preview: SnapshotPreview): void {
+  const base64 = preview.dataUrl.split(',')[1] ?? '';
   const androidBridge = getAndroidBridge();
   if (androidBridge?.savePngBase64) {
-    const base64 = preview.dataUrl.split(',')[1] ?? '';
     androidBridge.savePngBase64(preview.filename, base64);
+    return;
+  }
+
+  const iosBridge = getIosBridge();
+  if (iosBridge?.postMessage) {
+    iosBridge.postMessage({action: 'save', filename: preview.filename, base64});
     return;
   }
 
@@ -354,10 +370,16 @@ export function saveSnapshotPng(preview: SnapshotPreview): void {
 }
 
 export async function shareSnapshotPng(preview: SnapshotPreview): Promise<'shared' | 'saved'> {
+  const base64 = preview.dataUrl.split(',')[1] ?? '';
   const androidBridge = getAndroidBridge();
   if (androidBridge?.sharePngBase64) {
-    const base64 = preview.dataUrl.split(',')[1] ?? '';
     androidBridge.sharePngBase64(preview.filename, base64);
+    return 'shared';
+  }
+
+  const iosBridge = getIosBridge();
+  if (iosBridge?.postMessage) {
+    iosBridge.postMessage({action: 'share', filename: preview.filename, base64});
     return 'shared';
   }
 

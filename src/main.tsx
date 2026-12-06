@@ -7,7 +7,13 @@ import {registerSW} from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
 
-if ('serviceWorker' in navigator && !(window as unknown as {AndroidBridge?: unknown}).AndroidBridge) {
+const hasNativeBridge = Boolean(
+  (window as unknown as {AndroidBridge?: unknown}).AndroidBridge ||
+    (window as unknown as {webkit?: {messageHandlers?: {iosBridge?: unknown}}}).webkit
+      ?.messageHandlers?.iosBridge
+);
+
+if ('serviceWorker' in navigator && !hasNativeBridge) {
   registerSW({immediate: true});
 }
 

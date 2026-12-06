@@ -1,0 +1,66 @@
+name: Build iOS IPA (Unsigned)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build web bundle
+        run: |
+          npm install --legacy-peer-deps
+          npm run build
+          rm -rf ios/Istifsar/Public
+          mkdir -p ios/Istifsar/Public
+          cp -r dist/* ios/Istifsar/Public/
+          rm -rf ios/Istifsar/Public/assets/aistudio
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen generate
+
+      - name: Build unsigned iOS app
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project Istifsar.xcodeproj \
+            -scheme Istifsar \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Package IPA
+        working-directory: ios
+        run: |
+          rm -rf output
+          mkdir -p output/Payload
+          cp -R build/Build/Products/Release-iphoneos/Istifsar.app output/Payload/
+          cd output
+          zip -r Istifsar-unsigned.ipa Payload
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: istifsar-offline-ios-ipa
+          path: ios/output/Istifsar-unsigned.ipa
+          if-no-files-found: error
