@@ -163,7 +163,65 @@ function extractDenseCellValue(cell: DenseCell): CellValue {
   return cell.v;
 }
 
+const NEEDS_NFKC_RE = /[^\u0020-\u007E\u0621-\u064A\s]/;
+const HAS_UPPER_RE = /[A-Z\u00C0-\u024F]/;
+const QUERY_DATE_HINT_RE = /[\d/\-.]/;
+export const SEARCH_INDEX_ROW_LIMIT = 40000;
+
+export function rowMatchesQuery(
+  row: CellValue[],
+  headerKinds: ColumnKind[],
+  normalizedQuery: string
+): boolean {
+  if (!normalizedQuery) return true;
+  const checkDate = QUERY_DATE_HINT_RE.test(normalizedQuery);
+  const queryHasComma = normalizedQuery.includes(',');
+
+  for (let j = 0; j < row.length; j += 1) {
+    const val = row[j];
+    if (val === null || val === undefined || val === '') continue;
+
+    const kind = headerKinds[j] ?? 'general';
+    if (typeof val === 'number') {
+      if (String(val).includes(normalizedQuery)) return true;
+      if (queryHasComma && kind === 'amount' && (val >= 1000 || val <= -1000)) {
+        if (formatNumber(val, true).includes(normalizedQuery)) return true;
+      }
+      if (checkDate && kind === 'date') {
+        if (formatExcelDate(val).includes(normalizedQuery)) return true;
+      }
+      continue;
+    }
+
+    if (typeof val === 'string') {
+      const base = ARABIC_OR_PERSIAN_DIGIT_RE.test(val) ? normalizeDigits(val) : val;
+      const norm = NEEDS_NFKC_RE.test(base) ? base.normalize('NFKC') : base;
+      const lower = HAS_UPPER_RE.test(norm) ? norm.toLowerCase() : norm;
+      if (lower.includes(normalizedQuery)) return true;
+      if (checkDate && kind === 'date') {
+        if (formatExcelDate(val).includes(normalizedQuery)) return true;
+      }
+      if (queryHasComma && kind === 'amount') {
+        const numeric = base.trim().replace(/[,$\s]/g, '');
+        if (numeric && /^[-+]?\d+(\.\d+)?$/.test(numeric)) {
+          if (formatNumber(Number(numeric), true).includes(normalizedQuery)) return true;
+        }
+      }
+      continue;
+    }
+
+    const token = buildSearchToken(val, kind);
+    if (token && token.normalize('NFKC').toLowerCase().includes(normalizedQuery)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function buildSearchIndex(rows: CellValue[][], headerKinds: ColumnKind[]): string[] {
+  if (rows.length > SEARCH_INDEX_ROW_LIMIT) {
+    return [];
+  }
   const index = new Array<string>(rows.length);
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i];
@@ -174,7 +232,12 @@ export function buildSearchIndex(rows: CellValue[][], headerKinds: ColumnKind[])
         combined += combined ? ` ${token}` : token;
       }
     }
-    index[i] = combined.normalize('NFKC').toLowerCase();
+    if (!combined) {
+      index[i] = '';
+    } else {
+      const normalized = NEEDS_NFKC_RE.test(combined) ? combined.normalize('NFKC') : combined;
+      index[i] = HAS_UPPER_RE.test(normalized) ? normalized.toLowerCase() : normalized;
+    }
   }
   return index;
 }
@@ -472,12 +535,24 @@ export function stripEmptyColumns(
   };
 }
 
+export class PasswordRequiredError extends Error {
+  wrongPassword: boolean;
+  constructor(wrongPassword = false) {
+    super(wrongPassword ? 'كلمة المرور غير صحيحة.' : 'هذا الملف محمي بكلمة مرور للفتح.');
+    this.name = 'PasswordRequiredError';
+    this.wrongPassword = wrongPassword;
+  }
+}
+
 export async function readFileAsArrayBuffer(file: File): Promise<ArrayBuffer> {
   if (typeof file.arrayBuffer === 'function') {
     try {
-      return await file.arrayBuffer();
+      const buf = await file.arrayBuffer();
+      if (buf.byteLength > 0 || file.size === 0) {
+        return buf;
+      }
     } catch {
-      // Fallback to FileReader for older Android WebViews
+      // Fallback to FileReader for older Android WebViews or iOS file providers
     }
   }
 
@@ -500,25 +575,120 @@ export async function readFileAsArrayBuffer(file: File): Promise<ArrayBuffer> {
   });
 }
 
+function isBinarySpreadsheetBytes(bytes: Uint8Array): boolean {
+  if (bytes.length < 4) return false;
+  // ZIP (.xlsx, .xlsm, .xlsb, .ods)
+  if (bytes[0] === 0x50 && bytes[1] === 0x4b && (bytes[2] === 0x03 || bytes[2] === 0x05)) {
+    return true;
+  }
+  // OLE2 / CFB (.xls or encrypted Office package)
+  if (bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0) {
+    return true;
+  }
+  // Legacy BIFF2-BIFF5 (.xls)
+  if ((bytes[0] === 0x09 && (bytes[1] === 0x00 || bytes[1] === 0x02 || bytes[1] === 0x04 || bytes[1] === 0x08))) {
+    return true;
+  }
+  return false;
+}
+
+function decodeTextSpreadsheet(bytes: Uint8Array): string {
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return new TextDecoder('utf-16le').decode(bytes);
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return new TextDecoder('utf-16be').decode(bytes);
+  }
+  try {
+    return new TextDecoder('utf-8', {fatal: true}).decode(bytes);
+  } catch {
+    try {
+      return new TextDecoder('windows-1256').decode(bytes);
+    } catch {
+      return new TextDecoder().decode(bytes);
+    }
+  }
+}
+
 export function parseWorkbookBuffer(
   buffer: ArrayBuffer,
-  targetSheet: string | null = null
+  targetSheet: string | null = null,
+  password?: string
 ): XLSX.WorkBook {
-  const workbook = XLSX.read(buffer, {
-    type: 'array',
+  const bytes = new Uint8Array(buffer);
+  const isBinary = isBinarySpreadsheetBytes(bytes);
+
+  const readOnce = (opts: XLSX.ParsingOptions): XLSX.WorkBook => {
+    if (!isBinary) {
+      const text = decodeTextSpreadsheet(bytes);
+      return XLSX.read(text, {...opts, type: 'string'});
+    }
+    return XLSX.read(buffer, {...opts, type: 'array'});
+  };
+
+  const baseOptions: XLSX.ParsingOptions = {
     dense: true,
     WTF: false,
-    sheets: targetSheet ?? 0,
     cellFormula: false,
     cellHTML: false,
     cellNF: false,
     cellStyles: false,
     cellText: false,
-  });
-  if (!workbook.SheetNames.length) {
-    throw new Error('الملف لا يحتوي على أوراق عمل قابلة للقراءة.');
+  };
+
+  const tryWithSheetFallback = (pass?: string): XLSX.WorkBook => {
+    const opts: XLSX.ParsingOptions = {
+      ...baseOptions,
+      ...(pass !== undefined ? {password: pass} : {}),
+      ...(isBinary ? {sheets: targetSheet ?? 0} : {}),
+    };
+    try {
+      const wb = readOnce(opts);
+      if (wb.SheetNames.length > 0 && wb.Sheets[targetSheet ?? wb.SheetNames[0]]) {
+        return wb;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (/password|encrypt|FilePass/i.test(msg)) {
+        throw err;
+      }
+      // Fall through to full workbook read if single-sheet read failed on unusual format
+    }
+
+    const fullOpts: XLSX.ParsingOptions = {
+      ...baseOptions,
+      ...(pass !== undefined ? {password: pass} : {}),
+    };
+    return readOnce(fullOpts);
+  };
+
+  const passwordsToTry: Array<string | undefined> = password
+    ? [password]
+    : [undefined, 'VelvetSweatshop', ''];
+
+  let lastPasswordErr: unknown = null;
+  for (const candidate of passwordsToTry) {
+    try {
+      const workbook = tryWithSheetFallback(candidate);
+      if (!workbook.SheetNames.length) {
+        throw new Error('الملف لا يحتوي على أوراق عمل قابلة للقراءة.');
+      }
+      return workbook;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (/password|encrypt|FilePass/i.test(msg)) {
+        lastPasswordErr = err;
+        continue;
+      }
+      throw err;
+    }
   }
-  return workbook;
+
+  if (lastPasswordErr) {
+    throw new PasswordRequiredError(Boolean(password));
+  }
+
+  throw new Error('الملف لا يحتوي على أوراق عمل قابلة للقراءة.');
 }
 
 export function findTitleColumnIndex(headers: string[]): number {

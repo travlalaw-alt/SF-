@@ -1,4 +1,4 @@
-import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import React, {useCallback, useDeferredValue, useEffect, useMemo, useRef, useState} from 'react';
 import type * as XLSX from 'xlsx';
 import {useOnlineStatus} from './hooks/useOnlineStatus';
 import {usePWAInstall} from './hooks/usePWAInstall';
@@ -18,21 +18,65 @@ import {
   isDebtHighlightColumn,
   normalizeDigits,
   parseWorkbookBuffer,
+  PasswordRequiredError,
   readFileAsArrayBuffer,
+  rowMatchesQuery,
   stripEmptyColumns,
   type CellValue,
   type ColumnKind,
   type ParsedSheetView,
 } from './utils/excelParser';
 import {clearLocalFile, loadLocalFile, saveLocalFile} from './utils/localDb';
+import {tryParseStreamingCsv, tryParseStreamingXlsx} from './utils/streamingXlsx';
 
 type ViewMode = 'cards' | 'table';
 
 const PAGE_SIZE = 100;
+const CRASH_GUARD_KEY = 'istifsar_crash_guard';
+const IOS_MAX_IDB_FILE_BYTES = 20 * 1024 * 1024;
+const IOS_MAX_IDB_ROWS = 100000;
 
-async function parseFileToSheetView(file: File, targetSheet: string | null) {
+function readCrashGuard(): string | null {
+  try {
+    return window.localStorage.getItem(CRASH_GUARD_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeCrashGuard(value: string): void {
+  try {
+    window.localStorage.setItem(CRASH_GUARD_KEY, value);
+  } catch {
+    // Ignore storage quota/private-mode errors
+  }
+}
+
+function clearCrashGuard(): void {
+  try {
+    window.localStorage.removeItem(CRASH_GUARD_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+async function parseFileToSheetView(file: File, targetSheet: string | null, password?: string) {
+  if (!password) {
+    const streamedXlsx = await tryParseStreamingXlsx(file, targetSheet);
+    if (streamedXlsx) {
+      return streamedXlsx;
+    }
+
+    if (!targetSheet) {
+      const streamedCsv = await tryParseStreamingCsv(file, file.name);
+      if (streamedCsv) {
+        return streamedCsv;
+      }
+    }
+  }
+
   let buffer: ArrayBuffer | null = await readFileAsArrayBuffer(file);
-  let workbook: XLSX.WorkBook | null = parseWorkbookBuffer(buffer, targetSheet);
+  let workbook: XLSX.WorkBook | null = parseWorkbookBuffer(buffer, targetSheet, password);
   buffer = null;
 
   const chosenSheet =
@@ -42,7 +86,7 @@ async function parseFileToSheetView(file: File, targetSheet: string | null) {
 
   if (!workbook.Sheets[chosenSheet]) {
     let retryBuf: ArrayBuffer | null = await readFileAsArrayBuffer(file);
-    workbook = parseWorkbookBuffer(retryBuf, chosenSheet);
+    workbook = parseWorkbookBuffer(retryBuf, chosenSheet, password);
     retryBuf = null;
   }
 
@@ -50,6 +94,24 @@ async function parseFileToSheetView(file: File, targetSheet: string | null) {
   workbook = null;
   return extracted;
 }
+
+const UNSUPPORTED_NON_SHEET_EXT = new Set([
+  'png',
+  'jpg',
+  'jpeg',
+  'gif',
+  'webp',
+  'svg',
+  'pdf',
+  'mp3',
+  'mp4',
+  'mov',
+  'avi',
+  'apk',
+  'ipa',
+  'exe',
+  'dmg',
+]);
 
 export default function App() {
   const {isInstallable, isInstalled, isIOS, install} = usePWAInstall();
@@ -59,6 +121,7 @@ export default function App() {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const helpDialogRef = useRef<HTMLDialogElement | null>(null);
   const captureDialogRef = useRef<HTMLDialogElement | null>(null);
+  const passwordDialogRef = useRef<HTMLDialogElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const workbookRef = useRef<XLSX.WorkBook | null>(null);
   const currentFileRef = useRef<File | null>(null);
@@ -84,6 +147,13 @@ export default function App() {
   const [isReading, setIsReading] = useState(false);
   const [isCapturing, setIsCapturing] = useState(false);
   const [capturePreview, setCapturePreview] = useState<SnapshotPreview | null>(null);
+  const [pendingPassword, setPendingPassword] = useState<{
+    file: File;
+    targetSheet: string | null;
+    skipSave: boolean;
+    error: string;
+  } | null>(null);
+  const [passwordValue, setPasswordValue] = useState('');
   const [isDragging, setIsDragging] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [toast, setToast] = useState<{message: string; isError: boolean} | null>(null);
@@ -138,19 +208,34 @@ export default function App() {
   }, []);
 
   const processFile = useCallback(
-    async (file: File, targetSheet: string | null = null, skipSave = false) => {
-      const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
-      if (!['xlsx', 'xls', 'csv'].includes(ext)) {
-        showToast('يرجى اختيار ملف بصيغة xlsx أو xls أو csv.', true);
+    async (
+      file: File,
+      targetSheet: string | null = null,
+      skipSave = false,
+      password?: string
+    ) => {
+      const ext = file.name.includes('.') ? file.name.split('.').pop()?.toLowerCase() ?? '' : '';
+      if (ext && UNSUPPORTED_NON_SHEET_EXT.has(ext)) {
+        showToast('يرجى اختيار ملف جدول بيانات (xlsx أو xls أو xlsm أو xlsb أو ods أو csv).', true);
         return;
       }
-      if (file.size > 100 * 1024 * 1024) {
-        showToast('الملف أكبر من الحد المسموح (100 ميجابايت).', true);
+      if (file.size > 250 * 1024 * 1024) {
+        showToast('الملف أكبر من الحد المسموح (250 ميجابايت).', true);
         return;
       }
 
       setIsReading(true);
       showToast('جارٍ قراءة الملف وتجهيز البيانات…');
+
+      if (!targetSheet && password === undefined && file.size > 2 * 1024 * 1024) {
+        setHasData(false);
+        setHeaders([]);
+        setRows([]);
+        setHeaderKinds([]);
+        setSearchIndex([]);
+      }
+
+      writeCrashGuard(skipSave ? 'restore' : 'parse');
 
       try {
         await new Promise<void>((resolve) =>
@@ -160,27 +245,40 @@ export default function App() {
         workbookRef.current = null;
         currentFileRef.current = file;
 
-        const {view, searchIndex: nextIndex} = await parseFileToSheetView(file, targetSheet);
+        const {view, searchIndex: nextIndex} = await parseFileToSheetView(
+          file,
+          targetSheet,
+          password
+        );
+        setPendingPassword(null);
+        setPasswordValue('');
+        if (passwordDialogRef.current?.open) {
+          passwordDialogRef.current.close();
+        }
         applyParsedView(view, nextIndex, file.name);
 
         if (!skipSave) {
-          // Give iOS WebKit GC a brief moment to reclaim SheetJS structures before IndexedDB write
-          await new Promise<void>((resolve) => window.setTimeout(resolve, 60));
-          const shouldCacheParsedView = !isIOS && view.rows.length <= 40000;
-          try {
-            await saveLocalFile(file, shouldCacheParsedView ? view : null, {
-              name: file.name,
-              type: file.type || 'application/octet-stream',
-              lastModified: file.lastModified || Date.now(),
-            });
-            showToast(
-              shouldCacheParsedView
-                ? 'تم حفظ الملف وبياناته المقروءة على هذا الجهاز للعودة السريعة.'
-                : 'تم فتح الملف وحفظه محلياً على هذا الجهاز.'
-            );
-          } catch (saveErr) {
-            console.warn('تعذر حفظ الملف على هذا الجهاز:', saveErr);
-            showToast('تم فتح الملف، لكن تعذر حفظه في هذا المتصفح.');
+          if (isIOS && (file.size > IOS_MAX_IDB_FILE_BYTES || view.rows.length > IOS_MAX_IDB_ROWS)) {
+            showToast('تم فتح الملف بنجاح (كبير جداً للحفظ التلقائي على الآيفون لحماية الذاكرة).');
+          } else {
+            // Give iOS WebKit GC a brief moment to reclaim temporary structures before IndexedDB write
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 60));
+            const shouldCacheParsedView = !isIOS && view.rows.length <= 40000;
+            try {
+              await saveLocalFile(file, shouldCacheParsedView ? view : null, {
+                name: file.name,
+                type: file.type || 'application/octet-stream',
+                lastModified: file.lastModified || Date.now(),
+              });
+              showToast(
+                shouldCacheParsedView
+                  ? 'تم حفظ الملف وبياناته المقروءة على هذا الجهاز للعودة السريعة.'
+                  : 'تم فتح الملف وحفظه محلياً على هذا الجهاز.'
+              );
+            } catch (saveErr) {
+              console.warn('تعذر حفظ الملف على هذا الجهاز:', saveErr);
+              showToast('تم فتح الملف، لكن تعذر حفظه في هذا المتصفح.');
+            }
           }
         }
 
@@ -189,14 +287,28 @@ export default function App() {
         });
       } catch (err) {
         console.error('تعذر قراءة الملف محلياً:', err);
+        if (err instanceof PasswordRequiredError) {
+          setPendingPassword({
+            file,
+            targetSheet,
+            skipSave,
+            error: err.wrongPassword ? 'كلمة المرور غير صحيحة، حاول مرة أخرى.' : '',
+          });
+          setToast(null);
+          requestAnimationFrame(() => {
+            if (passwordDialogRef.current && !passwordDialogRef.current.open) {
+              passwordDialogRef.current.showModal();
+            }
+          });
+          return;
+        }
         const msg = err instanceof Error ? err.message : '';
-        const friendlyMessage = /password|encrypt/i.test(msg)
-          ? 'هذا الملف محمي بكلمة مرور لا يدعمها القارئ المحلي. أزل الحماية ثم أعد المحاولة.'
-          : /memory|allocation|large|size/i.test(msg)
-            ? 'تعذر فتح الملف بسبب حجمه أو ذاكرة الجهاز. جرّب نسخة أصغر أو احفظه بصيغة CSV.'
-            : 'تعذرت قراءة الملف على هذا الجهاز. تأكد من اكتمال تنزيله من تطبيق «الملفات» ثم أعد اختياره، أو جرّب حفظه بصيغة xlsx أو csv.';
+        const friendlyMessage = /memory|allocation|large|size/i.test(msg)
+          ? 'تعذر فتح الملف بسبب حجمه أو ذاكرة الجهاز. جرّب نسخة أصغر أو احفظه بصيغة CSV.'
+          : 'تعذرت قراءة الملف على هذا الجهاز. تأكد من أنه ملف إكسل أو CSV سليم ومكتمل التنزيل.';
         showToast(friendlyMessage, true);
       } finally {
+        clearCrashGuard();
         setIsReading(false);
       }
     },
@@ -207,9 +319,28 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     (async () => {
+      const priorCrash = readCrashGuard();
+      if (priorCrash) {
+        clearCrashGuard();
+        if (priorCrash === 'restore') {
+          await clearLocalFile().catch(() => undefined);
+        }
+        if (!cancelled) {
+          showToast(
+            'تجاوز الملف السابق ذاكرة الجهاز؛ تم فتح التطبيق بأمان، ويمكنك إرفاق ملف أخف أو بصيغة CSV.',
+            true
+          );
+        }
+        return;
+      }
+
       try {
+        writeCrashGuard('restore');
         const record = await loadLocalFile();
-        if (cancelled || !record?.blob || !record.name) return;
+        if (cancelled || !record?.blob || !record.name) {
+          clearCrashGuard();
+          return;
+        }
 
         const restoredFile = new File([record.blob], record.name, {
           type: record.type || record.blob.type,
@@ -237,15 +368,14 @@ export default function App() {
             restoredIndex,
             record.name
           );
+          clearCrashGuard();
           showToast('تمت استعادة البيانات المحفوظة مباشرة دون إعادة قراءة ملف Excel.');
           return;
         }
 
         await processFile(restoredFile, null, true);
-        if (!cancelled) {
-          showToast('تمت استعادة ملفك المحفوظ من هذا الجهاز.');
-        }
       } catch (err) {
+        clearCrashGuard();
         console.warn('تعذرت استعادة الملف المحفوظ:', err);
       }
     })();
@@ -307,10 +437,14 @@ export default function App() {
 
   const handleFileInputChange = useCallback(
     async (e: React.ChangeEvent<HTMLInputElement>) => {
-      const file = e.target.files?.[0];
-      e.target.value = '';
-      if (file) {
-        await processFile(file);
+      const inputEl = e.currentTarget;
+      const file = inputEl.files?.[0];
+      try {
+        if (file) {
+          await processFile(file);
+        }
+      } finally {
+        inputEl.value = '';
       }
     },
     [processFile]
@@ -363,20 +497,40 @@ export default function App() {
     () => normalizeDigits(searchQuery.trim()).normalize('NFKC').toLowerCase(),
     [searchQuery]
   );
+  const deferredQuery = useDeferredValue(normalizedQuery);
 
   const filteredIndices = useMemo(() => {
+    const total = rows.length;
+    if (total === 0) return [];
+
+    if (!deferredQuery) {
+      const all = new Array<number>(total);
+      for (let i = 0; i < total; i += 1) {
+        all[i] = i;
+      }
+      return all;
+    }
+
     const result: number[] = [];
-    for (let i = 0; i < searchIndex.length; i += 1) {
-      if (!normalizedQuery || searchIndex[i].includes(normalizedQuery)) {
-        result.push(i);
+    if (searchIndex.length === total) {
+      for (let i = 0; i < total; i += 1) {
+        if (searchIndex[i].includes(deferredQuery)) {
+          result.push(i);
+        }
+      }
+    } else {
+      for (let i = 0; i < total; i += 1) {
+        if (rowMatchesQuery(rows[i], headerKinds, deferredQuery)) {
+          result.push(i);
+        }
       }
     }
     return result;
-  }, [normalizedQuery, searchIndex]);
+  }, [deferredQuery, headerKinds, rows, searchIndex]);
 
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
-  }, [normalizedQuery, sheetName]);
+  }, [deferredQuery, sheetName]);
 
   const renderedIndices = useMemo(
     () => filteredIndices.slice(0, visibleCount),
@@ -606,7 +760,7 @@ export default function App() {
             id="fileInput"
             className="visually-hidden"
             type="file"
-            accept={isIOS ? undefined : '.xlsx,.xls,.csv'}
+            tabIndex={-1}
             onChange={handleFileInputChange}
           />
         </div>
@@ -669,7 +823,8 @@ export default function App() {
               )}
             </div>
             <p className="format-note">
-              يدعم صيغ xlsx و xls و csv، ويعمل بالكامل دون إنترنت.
+              يدعم جميع صيغ الإكسل (xlsx و xlsm و xlsb و xls و ods و csv) حتى المحمية من التعديل
+              أو التنسيق، ويعمل بالكامل دون إنترنت.
               <br />
               كل المعالجة تجري داخل جهازك دون إرسال أي بيانات.
             </p>
@@ -1105,6 +1260,71 @@ export default function App() {
             إغلاق
           </button>
         </div>
+      </dialog>
+
+      <dialog
+        ref={passwordDialogRef}
+        id="passwordDialog"
+        className="help-dialog password-dialog"
+        onClose={() => {
+          setPendingPassword(null);
+          setPasswordValue('');
+        }}
+        onClick={(e) => {
+          if (e.target === passwordDialogRef.current) {
+            passwordDialogRef.current.close();
+          }
+        }}
+      >
+        <button
+          className="dialog-close"
+          type="button"
+          aria-label="إغلاق"
+          onClick={() => passwordDialogRef.current?.close()}
+        >
+          ×
+        </button>
+        <h2>ملف محمي بكلمة مرور</h2>
+        <p>هذا الملف مشفّر بكلمة مرور للفتح؛ أدخل كلمة المرور لعرض بياناته محلياً:</p>
+        <form
+          className="password-form"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (!pendingPassword) return;
+            await processFile(
+              pendingPassword.file,
+              pendingPassword.targetSheet,
+              pendingPassword.skipSave,
+              passwordValue
+            );
+          }}
+        >
+          <input
+            className="password-input"
+            type="password"
+            placeholder="أدخل كلمة مرور الملف…"
+            autoFocus
+            value={passwordValue}
+            onChange={(e) => setPasswordValue(e.target.value)}
+          />
+          {pendingPassword?.error && (
+            <div className="password-error" role="alert">
+              {pendingPassword.error}
+            </div>
+          )}
+          <div className="dialog-actions">
+            <button className="button button-dark dialog-ok" type="submit" disabled={isReading}>
+              {isReading ? 'جارٍ الفتح…' : 'فتح الملف'}
+            </button>
+            <button
+              className="button button-quiet"
+              type="button"
+              onClick={() => passwordDialogRef.current?.close()}
+            >
+              إلغاء
+            </button>
+          </div>
+        </form>
       </dialog>
     </div>
   );

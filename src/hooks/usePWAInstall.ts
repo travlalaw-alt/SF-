@@ -14,6 +14,14 @@ function isNativeShell(): boolean {
   return Boolean(win.AndroidBridge || win.webkit?.messageHandlers?.iosBridge);
 }
 
+function detectIOSDevice(): boolean {
+  if (typeof window === 'undefined') return false;
+  const userAgent = window.navigator.userAgent.toLowerCase();
+  const isIpadOS =
+    window.navigator.platform === 'MacIntel' && (window.navigator.maxTouchPoints ?? 0) > 1;
+  return /iphone|ipad|ipod/.test(userAgent) || isIpadOS;
+}
+
 export function usePWAInstall() {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isInstalled, setIsInstalled] = useState<boolean>(() => {
@@ -24,7 +32,7 @@ export function usePWAInstall() {
       (window.navigator as unknown as {standalone?: boolean}).standalone === true
     );
   });
-  const [isIOS, setIsIOS] = useState(false);
+  const [isIOS, setIsIOS] = useState<boolean>(() => detectIOSDevice());
 
   useEffect(() => {
     const checkStandalone = () => {
@@ -36,8 +44,7 @@ export function usePWAInstall() {
     };
 
     checkStandalone();
-    const userAgent = window.navigator.userAgent.toLowerCase();
-    setIsIOS(/iphone|ipad|ipod/.test(userAgent));
+    setIsIOS(detectIOSDevice());
 
     const handleBeforeInstallPrompt = (e: Event) => {
       e.preventDefault();

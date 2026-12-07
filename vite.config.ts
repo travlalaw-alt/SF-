@@ -6,8 +6,9 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
-  const rawBase = process.env.VITE_BASE_PATH || '/';
-  const basePath = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
+  const rawBase = (process.env.VITE_BASE_PATH || '/').trim();
+  const normalized = rawBase.replace(/\/+$/, '');
+  const basePath = normalized ? `${normalized}/` : '/';
 
   return {
     base: basePath,
