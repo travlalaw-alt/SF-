@@ -30,6 +30,27 @@ type ViewMode = 'cards' | 'table';
 
 const PAGE_SIZE = 100;
 
+async function parseFileToSheetView(file: File, targetSheet: string | null) {
+  let buffer: ArrayBuffer | null = await readFileAsArrayBuffer(file);
+  let workbook: XLSX.WorkBook | null = parseWorkbookBuffer(buffer, targetSheet);
+  buffer = null;
+
+  const chosenSheet =
+    targetSheet && workbook.SheetNames.includes(targetSheet)
+      ? targetSheet
+      : workbook.SheetNames[0];
+
+  if (!workbook.Sheets[chosenSheet]) {
+    let retryBuf: ArrayBuffer | null = await readFileAsArrayBuffer(file);
+    workbook = parseWorkbookBuffer(retryBuf, chosenSheet);
+    retryBuf = null;
+  }
+
+  const extracted = extractSheetView(workbook, chosenSheet, true);
+  workbook = null;
+  return extracted;
+}
+
 export default function App() {
   const {isInstallable, isInstalled, isIOS, install} = usePWAInstall();
   const isOnline = useOnlineStatus();
@@ -117,7 +138,7 @@ export default function App() {
   }, []);
 
   const processFile = useCallback(
-    async (file: File, targetSheet: string | null = null) => {
+    async (file: File, targetSheet: string | null = null, skipSave = false) => {
       const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
       if (!['xlsx', 'xls', 'csv'].includes(ext)) {
         showToast('يرجى اختيار ملف بصيغة xlsx أو xls أو csv.', true);
@@ -136,29 +157,31 @@ export default function App() {
           requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
         );
 
-        const buffer = await readFileAsArrayBuffer(file);
-        const detachedFile = new File([buffer], file.name, {
-          type: file.type || 'application/octet-stream',
-          lastModified: file.lastModified || Date.now(),
-        });
-        const workbook = parseWorkbookBuffer(buffer);
-        workbookRef.current = workbook;
-        currentFileRef.current = detachedFile;
+        workbookRef.current = null;
+        currentFileRef.current = file;
 
-        const chosenSheet =
-          targetSheet && workbook.SheetNames.includes(targetSheet)
-            ? targetSheet
-            : workbook.SheetNames[0];
-
-        const {view, searchIndex: nextIndex} = extractSheetView(workbook, chosenSheet);
+        const {view, searchIndex: nextIndex} = await parseFileToSheetView(file, targetSheet);
         applyParsedView(view, nextIndex, file.name);
 
-        try {
-          await saveLocalFile(detachedFile, view);
-          showToast('تم حفظ الملف وبياناته المقروءة على هذا الجهاز للعودة السريعة.');
-        } catch (saveErr) {
-          console.warn('تعذر حفظ الملف على هذا الجهاز:', saveErr);
-          showToast('تم فتح الملف، لكن تعذر حفظه في هذا المتصفح.');
+        if (!skipSave) {
+          // Give iOS WebKit GC a brief moment to reclaim SheetJS structures before IndexedDB write
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 60));
+          const shouldCacheParsedView = !isIOS && view.rows.length <= 40000;
+          try {
+            await saveLocalFile(file, shouldCacheParsedView ? view : null, {
+              name: file.name,
+              type: file.type || 'application/octet-stream',
+              lastModified: file.lastModified || Date.now(),
+            });
+            showToast(
+              shouldCacheParsedView
+                ? 'تم حفظ الملف وبياناته المقروءة على هذا الجهاز للعودة السريعة.'
+                : 'تم فتح الملف وحفظه محلياً على هذا الجهاز.'
+            );
+          } catch (saveErr) {
+            console.warn('تعذر حفظ الملف على هذا الجهاز:', saveErr);
+            showToast('تم فتح الملف، لكن تعذر حفظه في هذا المتصفح.');
+          }
         }
 
         requestAnimationFrame(() => {
@@ -177,7 +200,7 @@ export default function App() {
         setIsReading(false);
       }
     },
-    [applyParsedView, showToast]
+    [applyParsedView, isIOS, showToast]
   );
 
   // Restore saved file / cached view immediately on startup (100% offline)
@@ -218,7 +241,7 @@ export default function App() {
           return;
         }
 
-        await processFile(restoredFile);
+        await processFile(restoredFile, null, true);
         if (!cancelled) {
           showToast('تمت استعادة ملفك المحفوظ من هذا الجهاز.');
         }
@@ -234,22 +257,24 @@ export default function App() {
 
   const handleSheetChange = useCallback(
     async (nextSheet: string) => {
-      if (workbookRef.current && workbookRef.current.Sheets[nextSheet]) {
-        const {view, searchIndex: nextIndex} = extractSheetView(workbookRef.current, nextSheet);
-        applyParsedView(view, nextIndex, fileName);
-        if (currentFileRef.current) {
-          saveLocalFile(currentFileRef.current, view).catch((err) =>
-            console.warn('تعذر تحديث نسخة ورقة العمل المحفوظة:', err)
-          );
-        }
-        return;
-      }
-
       if (currentFileRef.current) {
-        await processFile(currentFileRef.current, nextSheet);
+        try {
+          await processFile(currentFileRef.current, nextSheet);
+          return;
+        } catch {
+          const record = await loadLocalFile().catch(() => null);
+          if (record?.blob && record.name) {
+            const restored = new File([record.blob], record.name, {
+              type: record.type || record.blob.type,
+              lastModified: record.lastModified || Date.now(),
+            });
+            currentFileRef.current = restored;
+            await processFile(restored, nextSheet, true);
+          }
+        }
       }
     },
-    [applyParsedView, fileName, processFile]
+    [processFile]
   );
 
   const handleRemoveFile = useCallback(async () => {

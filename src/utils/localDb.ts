@@ -30,29 +30,49 @@ function openDatabase(): Promise<IDBDatabase> {
 }
 
 export async function saveLocalFile(
-  file: File,
-  cachedView: ParsedSheetView | null = null
+  file: Blob & {name?: string; lastModified?: number},
+  cachedView: ParsedSheetView | null = null,
+  meta?: {name: string; type: string; lastModified: number}
 ): Promise<void> {
-  const db = await openDatabase();
+  const name = meta?.name ?? file.name ?? 'excel-file';
+  const type = meta?.type ?? file.type ?? 'application/octet-stream';
+  const lastModified = meta?.lastModified ?? file.lastModified ?? Date.now();
+
+  const writeRecord = async (blobToStore: Blob) => {
+    const db = await openDatabase();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        tx.objectStore(STORE_NAME).put(
+          {
+            blob: blobToStore,
+            name,
+            type,
+            lastModified,
+            cachedView,
+          } satisfies StoredFileRecord,
+          CURRENT_KEY
+        );
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error('تعذر حفظ الملف.'));
+        tx.onabort = () => reject(tx.error ?? new Error('أُلغي حفظ الملف.'));
+      });
+    } finally {
+      db.close();
+    }
+  };
+
   try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put(
-        {
-          blob: file,
-          name: file.name,
-          type: file.type,
-          lastModified: file.lastModified,
-          cachedView,
-        } satisfies StoredFileRecord,
-        CURRENT_KEY
-      );
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('تعذر حفظ الملف.'));
-      tx.onabort = () => reject(tx.error ?? new Error('أُلغي حفظ الملف.'));
-    });
-  } finally {
-    db.close();
+    await writeRecord(file);
+  } catch (err) {
+    // On iOS Safari, File objects picked from iCloud/Files can fail structured cloning into IDB
+    if (err instanceof Error && (err.name === 'DataCloneError' || /clone/i.test(err.message))) {
+      const buffer = await file.arrayBuffer();
+      const detachedBlob = new Blob([buffer], {type});
+      await writeRecord(detachedBlob);
+      return;
+    }
+    throw err;
   }
 }
 

@@ -109,6 +109,8 @@ export function formatCellDisplay(
   return String(value);
 }
 
+const ARABIC_OR_PERSIAN_DIGIT_RE = /[٠-٩۰-۹]/;
+
 export function buildSearchToken(value: CellValue, kind: ColumnKind): string {
   if (value === null || value === undefined || value === '') return '';
   if (kind === 'date') return `${String(value)} ${formatExcelDate(value)}`;
@@ -116,14 +118,22 @@ export function buildSearchToken(value: CellValue, kind: ColumnKind): string {
 
   if (typeof value === 'number') {
     const rawStr = String(value);
-    return kind === 'amount' ? `${rawStr} ${formatNumber(value, true)}` : rawStr;
+    return kind === 'amount' && (value >= 1000 || value <= -1000)
+      ? `${rawStr} ${formatNumber(value, true)}`
+      : rawStr;
   }
 
-  const normalized = normalizeDigits(String(value));
+  const rawText = String(value);
+  const normalized = ARABIC_OR_PERSIAN_DIGIT_RE.test(rawText)
+    ? normalizeDigits(rawText)
+    : rawText;
   if (kind === 'amount') {
     const numeric = normalized.trim().replace(/[,$\s]/g, '');
     if (numeric && /^[-+]?\d+(\.\d+)?$/.test(numeric)) {
-      return `${normalized} ${formatNumber(Number(numeric), true)}`;
+      const parsedNum = Number(numeric);
+      return parsedNum >= 1000 || parsedNum <= -1000
+        ? `${normalized} ${formatNumber(parsedNum, true)}`
+        : normalized;
     }
   }
 
@@ -133,9 +143,24 @@ export function buildSearchToken(value: CellValue, kind: ColumnKind): string {
 function hasNonEmptyCell(row: CellValue[]): boolean {
   for (let i = 0; i < row.length; i += 1) {
     const cell = row[i];
-    if (cell !== '' && cell !== null && cell !== undefined) return true;
+    if (cell !== '' && cell !== null && cell !== undefined) {
+      if (typeof cell !== 'string' || cell.trim() !== '') return true;
+    }
   }
   return false;
+}
+
+function isNonEmptyValue(cell: CellValue): boolean {
+  if (cell === '' || cell === null || cell === undefined) return false;
+  if (typeof cell === 'string') return cell.trim() !== '';
+  return true;
+}
+
+type DenseCell = {t?: string; v?: CellValue} | undefined | null;
+
+function extractDenseCellValue(cell: DenseCell): CellValue {
+  if (!cell || cell.t === 'z' || cell.v === undefined || cell.v === null) return '';
+  return cell.v;
 }
 
 export function buildSearchIndex(rows: CellValue[][], headerKinds: ColumnKind[]): string[] {
@@ -146,7 +171,7 @@ export function buildSearchIndex(rows: CellValue[][], headerKinds: ColumnKind[])
     for (let j = 0; j < row.length; j += 1) {
       const token = buildSearchToken(row[j], headerKinds[j] ?? 'general');
       if (token) {
-        combined += ` ${token}`;
+        combined += combined ? ` ${token}` : token;
       }
     }
     index[i] = combined.normalize('NFKC').toLowerCase();
@@ -154,17 +179,181 @@ export function buildSearchIndex(rows: CellValue[][], headerKinds: ColumnKind[])
   return index;
 }
 
-export function extractSheetView(workbook: XLSX.WorkBook, sheetName: string): {
+export function extractSheetView(
+  workbook: XLSX.WorkBook,
+  sheetName: string,
+  releaseSheetData = false
+): {
   view: ParsedSheetView;
   searchIndex: string[];
 } {
   const sheet = workbook.Sheets[sheetName];
+  let headers: string[] = [];
+  let rows: CellValue[][] = [];
+  let headerKinds: ColumnKind[] = [];
+
+  if (Array.isArray(sheet)) {
+    const denseRows = sheet as unknown as DenseCell[][];
+    const sampleRows: CellValue[][] = [];
+    let headerRowIndex = -1;
+    let firstDataRowIndex = -1;
+    let maxColCount = 0;
+
+    for (let r = 0; r < denseRows.length; r += 1) {
+      const denseRow = denseRows[r];
+      if (!denseRow || !denseRow.length) continue;
+
+      let rowHasContent = false;
+      const values = new Array<CellValue>(denseRow.length);
+      for (let c = 0; c < denseRow.length; c += 1) {
+        const val = extractDenseCellValue(denseRow[c]);
+        values[c] = val;
+        if (isNonEmptyValue(val)) {
+          rowHasContent = true;
+        }
+      }
+
+      if (!rowHasContent) continue;
+
+      if (headerRowIndex === -1) {
+        headerRowIndex = r;
+        sampleRows.push(values);
+        maxColCount = Math.max(maxColCount, values.length);
+      } else {
+        firstDataRowIndex = r;
+        sampleRows.push(values);
+        maxColCount = Math.max(maxColCount, values.length);
+        break;
+      }
+    }
+
+    if (sampleRows.length > 0 && maxColCount > 0) {
+      // Pass 1: find maximum column width and which columns have at least one non-empty data cell
+      const colHasData = new Uint8Array(maxColCount);
+      let dataRowCount = 0;
+
+      if (firstDataRowIndex !== -1) {
+        for (let r = firstDataRowIndex; r < denseRows.length; r += 1) {
+          const denseRow = denseRows[r];
+          if (!denseRow || !denseRow.length) continue;
+
+          let rowNonEmpty = false;
+          for (let c = 0; c < denseRow.length; c += 1) {
+            const val = extractDenseCellValue(denseRow[c]);
+            if (isNonEmptyValue(val)) {
+              rowNonEmpty = true;
+              if (c < maxColCount) {
+                colHasData[c] = 1;
+              }
+            }
+          }
+          if (rowNonEmpty) {
+            dataRowCount += 1;
+          }
+        }
+      }
+
+      const rawHeaders = Array.from({length: maxColCount}, (_, colIdx) => {
+        const cell = sampleRows[0]?.[colIdx];
+        return cell === '' || cell === null || cell === undefined
+          ? `عمود ${colIdx + 1}`
+          : String(cell);
+      });
+
+      const keepIndices: number[] = [];
+      if (dataRowCount === 0) {
+        for (let c = 0; c < maxColCount; c += 1) {
+          const headerText = rawHeaders[c].trim();
+          if (headerText && !/^عمود \d+$/.test(headerText)) {
+            keepIndices.push(c);
+          }
+        }
+        if (
+          sampleRows[0].some((cell) => typeof cell === 'number' || cell instanceof Date)
+        ) {
+          const singleRow = keepIndices.map((idx) => sampleRows[0][idx] ?? '');
+          rows = [singleRow];
+          headers = keepIndices.map((idx) =>
+            /^عمود \d+$/.test(rawHeaders[idx]) ? `حقل ${idx + 1}` : rawHeaders[idx]
+          );
+        } else {
+          headers = keepIndices.map((idx) => rawHeaders[idx]);
+        }
+      } else {
+        for (let c = 0; c < maxColCount; c += 1) {
+          if (colHasData[c] === 1) {
+            keepIndices.push(c);
+          }
+        }
+        headers = keepIndices.map((idx) => rawHeaders[idx]);
+        rows = new Array<CellValue[]>(dataRowCount);
+        let writeIdx = 0;
+
+        for (let r = firstDataRowIndex; r < denseRows.length; r += 1) {
+          const denseRow = denseRows[r];
+          if (!denseRow || !denseRow.length) continue;
+
+          let rowNonEmpty = false;
+          for (let c = 0; c < denseRow.length; c += 1) {
+            if (isNonEmptyValue(extractDenseCellValue(denseRow[c]))) {
+              rowNonEmpty = true;
+              break;
+            }
+          }
+          if (!rowNonEmpty) {
+            if (releaseSheetData) {
+              denseRows[r] = [];
+            }
+            continue;
+          }
+
+          const projected = new Array<CellValue>(keepIndices.length);
+          for (let k = 0; k < keepIndices.length; k += 1) {
+            projected[k] = extractDenseCellValue(denseRow[keepIndices[k]]);
+          }
+          rows[writeIdx] = projected;
+          writeIdx += 1;
+
+          if (releaseSheetData) {
+            denseRows[r] = [];
+          }
+        }
+
+        if (writeIdx < rows.length) {
+          rows.length = writeIdx;
+        }
+      }
+
+      if (releaseSheetData) {
+        delete workbook.Sheets[sheetName];
+      }
+
+      headerKinds = headers.map(detectColumnKind);
+      const searchIndex = buildSearchIndex(rows, headerKinds);
+      return {
+        view: {
+          sheetName,
+          sheetNames: workbook.SheetNames,
+          headers,
+          rows,
+          headerKinds,
+        },
+        searchIndex,
+      };
+    }
+  }
+
+  // Fallback for non-dense worksheets
   const rawRows = XLSX.utils.sheet_to_json<CellValue[]>(sheet, {
     header: 1,
     defval: '',
     raw: true,
     blankrows: false,
   });
+
+  if (releaseSheetData) {
+    delete workbook.Sheets[sheetName];
+  }
 
   const sampleRows: CellValue[][] = [];
   for (const row of rawRows) {
@@ -173,9 +362,6 @@ export function extractSheetView(workbook: XLSX.WorkBook, sheetName: string): {
       if (sampleRows.length === 2) break;
     }
   }
-
-  let headers: string[] = [];
-  let rows: CellValue[][] = [];
 
   if (sampleRows.length > 0) {
     const columnCount = Math.max(sampleRows[0].length, sampleRows[1]?.length ?? 0);
@@ -187,7 +373,9 @@ export function extractSheetView(workbook: XLSX.WorkBook, sheetName: string): {
     });
 
     let skippedHeader = false;
-    for (const row of rawRows) {
+    for (let i = 0; i < rawRows.length; i += 1) {
+      const row = rawRows[i];
+      rawRows[i] = [];
       if (!hasNonEmptyCell(row)) continue;
       if (!skippedHeader) {
         skippedHeader = true;
@@ -197,8 +385,8 @@ export function extractSheetView(workbook: XLSX.WorkBook, sheetName: string): {
         rows.push(row);
       } else {
         const padded = new Array<CellValue>(columnCount);
-        for (let i = 0; i < columnCount; i += 1) {
-          padded[i] = row[i] ?? '';
+        for (let c = 0; c < columnCount; c += 1) {
+          padded[c] = row[c] ?? '';
         }
         rows.push(padded);
       }
@@ -312,8 +500,21 @@ export async function readFileAsArrayBuffer(file: File): Promise<ArrayBuffer> {
   });
 }
 
-export function parseWorkbookBuffer(buffer: ArrayBuffer): XLSX.WorkBook {
-  const workbook = XLSX.read(buffer, {type: 'array', dense: true, WTF: false});
+export function parseWorkbookBuffer(
+  buffer: ArrayBuffer,
+  targetSheet: string | null = null
+): XLSX.WorkBook {
+  const workbook = XLSX.read(buffer, {
+    type: 'array',
+    dense: true,
+    WTF: false,
+    sheets: targetSheet ?? 0,
+    cellFormula: false,
+    cellHTML: false,
+    cellNF: false,
+    cellStyles: false,
+    cellText: false,
+  });
   if (!workbook.SheetNames.length) {
     throw new Error('الملف لا يحتوي على أوراق عمل قابلة للقراءة.');
   }
