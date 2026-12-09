@@ -26,15 +26,16 @@ import {
   type ColumnKind,
   type ParsedSheetView,
 } from './utils/excelParser';
-import {clearLocalFile, loadLocalFile, saveLocalFile} from './utils/localDb';
+import {clearLocalFile, getSavedLocalFileName, loadLocalFile, saveLocalFile} from './utils/localDb';
 import {tryParseStreamingCsv, tryParseStreamingXlsx} from './utils/streamingXlsx';
 
 type ViewMode = 'cards' | 'table';
 
 const PAGE_SIZE = 100;
 const CRASH_GUARD_KEY = 'istifsar_crash_guard';
-const IOS_MAX_IDB_FILE_BYTES = 20 * 1024 * 1024;
-const IOS_MAX_IDB_ROWS = 100000;
+const MAX_IDB_SAVE_BYTES = 200 * 1024 * 1024;
+const MAX_IDB_CACHE_ROWS = 400000;
+const MAX_UPLOAD_BYTES = 350 * 1024 * 1024;
 
 function readCrashGuard(): string | null {
   try {
@@ -126,6 +127,9 @@ export default function App() {
   const workbookRef = useRef<XLSX.WorkBook | null>(null);
   const currentFileRef = useRef<File | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const searchCacheRef = useRef<{rowsRef: CellValue[][]; query: string; indices: number[]} | null>(
+    null
+  );
 
   const [hasData, setHasData] = useState(false);
   const [fileName, setFileName] = useState('');
@@ -156,6 +160,7 @@ export default function App() {
   const [passwordValue, setPasswordValue] = useState('');
   const [isDragging, setIsDragging] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [savedResumeName, setSavedResumeName] = useState<string | null>(null);
   const [toast, setToast] = useState<{message: string; isError: boolean} | null>(null);
 
   const showToast = useCallback((message: string, isError = false) => {
@@ -219,8 +224,8 @@ export default function App() {
         showToast('يرجى اختيار ملف جدول بيانات (xlsx أو xls أو xlsm أو xlsb أو ods أو csv).', true);
         return;
       }
-      if (file.size > 250 * 1024 * 1024) {
-        showToast('الملف أكبر من الحد المسموح (250 ميجابايت).', true);
+      if (file.size > MAX_UPLOAD_BYTES) {
+        showToast('الملف أكبر من الحد المسموح (300 ميجابايت).', true);
         return;
       }
 
@@ -256,28 +261,34 @@ export default function App() {
           passwordDialogRef.current.close();
         }
         applyParsedView(view, nextIndex, file.name);
+        clearCrashGuard();
+        setSavedResumeName(null);
 
         if (!skipSave) {
-          if (isIOS && (file.size > IOS_MAX_IDB_FILE_BYTES || view.rows.length > IOS_MAX_IDB_ROWS)) {
-            showToast('تم فتح الملف بنجاح (كبير جداً للحفظ التلقائي على الآيفون لحماية الذاكرة).');
+          const canCacheParsed = view.rows.length <= MAX_IDB_CACHE_ROWS && !password;
+          const canStoreRaw =
+            file.size <= MAX_IDB_SAVE_BYTES &&
+            (Boolean(password) || view.sheetNames.length > 1 || !canCacheParsed);
+
+          if (!canCacheParsed && !canStoreRaw) {
+            showToast('تم فتح الملف بنجاح (الملف ضخم جداً للحفظ التلقائي).');
           } else {
-            // Give iOS WebKit GC a brief moment to reclaim temporary structures before IndexedDB write
-            await new Promise<void>((resolve) => window.setTimeout(resolve, 60));
-            const shouldCacheParsedView = !isIOS && view.rows.length <= 40000;
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 30));
             try {
-              await saveLocalFile(file, shouldCacheParsedView ? view : null, {
+              await saveLocalFile(file, canCacheParsed ? view : null, {
                 name: file.name,
                 type: file.type || 'application/octet-stream',
                 lastModified: file.lastModified || Date.now(),
+                storeRawFile: canStoreRaw,
               });
               showToast(
-                shouldCacheParsedView
-                  ? 'تم حفظ الملف وبياناته المقروءة على هذا الجهاز للعودة السريعة.'
-                  : 'تم فتح الملف وحفظه محلياً على هذا الجهاز.'
+                canCacheParsed
+                  ? 'تم حفظ الملف وبياناته مضغوطة على جهازك للعودة السريعة.'
+                  : 'تم حفظ الملف على جهازك؛ سيُفتح تلقائياً عند العودة.'
               );
             } catch (saveErr) {
               console.warn('تعذر حفظ الملف على هذا الجهاز:', saveErr);
-              showToast('تم فتح الملف، لكن تعذر حفظه في هذا المتصفح.');
+              showToast('تم فتح الملف، لكن مساحة المتصفح امتلأت ولم يُحفظ تلقائياً.');
             }
           }
         }
@@ -315,6 +326,56 @@ export default function App() {
     [applyParsedView, isIOS, showToast]
   );
 
+  const restoreSavedFile = useCallback(async () => {
+    try {
+      writeCrashGuard('restore');
+      const record = await loadLocalFile();
+      if (!record || (!record.blob && !record.cachedView) || !record.name) {
+        clearCrashGuard();
+        setSavedResumeName(null);
+        showToast('لم يتم العثور على ملف محفوظ للاستعادة.', true);
+        return;
+      }
+
+      const restoredFile = record.blob
+        ? new File([record.blob], record.name, {
+            type: record.type || record.blob.type,
+            lastModified: record.lastModified || Date.now(),
+          })
+        : null;
+      currentFileRef.current = restoredFile;
+
+      if (record.cachedView?.rows && record.cachedView?.headers) {
+        const kinds =
+          record.cachedView.headerKinds ?? record.cachedView.headers.map(() => 'general' as const);
+        const restoredIndex = buildSearchIndex(record.cachedView.rows, kinds);
+        applyParsedView(
+          {
+            ...record.cachedView,
+            headers: record.cachedView.headers,
+            rows: record.cachedView.rows,
+            headerKinds: kinds,
+            sheetNames: record.cachedView.sheetNames ?? [record.cachedView.sheetName],
+          },
+          restoredIndex,
+          record.name
+        );
+        clearCrashGuard();
+        setSavedResumeName(null);
+        showToast('تمت استعادة البيانات المحفوظة بسرعة فائقة.');
+        return;
+      }
+
+      if (restoredFile) {
+        await processFile(restoredFile, null, true);
+      }
+    } catch (err) {
+      clearCrashGuard();
+      console.warn('تعذرت استعادة الملف المحفوظ:', err);
+      showToast('تعذرت استعادة الملف المحفوظ على هذا الجهاز.', true);
+    }
+  }, [applyParsedView, processFile, showToast]);
+
   // Restore saved file / cached view immediately on startup (100% offline)
   useEffect(() => {
     let cancelled = false;
@@ -322,12 +383,13 @@ export default function App() {
       const priorCrash = readCrashGuard();
       if (priorCrash) {
         clearCrashGuard();
-        if (priorCrash === 'restore') {
-          await clearLocalFile().catch(() => undefined);
-        }
+        const existingName = await getSavedLocalFileName();
         if (!cancelled) {
+          setSavedResumeName(existingName);
           showToast(
-            'تجاوز الملف السابق ذاكرة الجهاز؛ تم فتح التطبيق بأمان، ويمكنك إرفاق ملف أخف أو بصيغة CSV.',
+            existingName
+              ? 'توقفت القراءة في المرة السابقة؛ يمكنك الضغط على «استعادة» أو اختيار ملف آخر.'
+              : 'تجاوز الملف السابق ذاكرة الجهاز؛ تم فتح التطبيق بأمان.',
             true
           );
         }
@@ -337,32 +399,29 @@ export default function App() {
       try {
         writeCrashGuard('restore');
         const record = await loadLocalFile();
-        if (cancelled || !record?.blob || !record.name) {
+        if (cancelled || !record || (!record.blob && !record.cachedView) || !record.name) {
           clearCrashGuard();
           return;
         }
 
-        const restoredFile = new File([record.blob], record.name, {
-          type: record.type || record.blob.type,
-          lastModified: record.lastModified || Date.now(),
-        });
+        const restoredFile = record.blob
+          ? new File([record.blob], record.name, {
+              type: record.type || record.blob.type,
+              lastModified: record.lastModified || Date.now(),
+            })
+          : null;
         currentFileRef.current = restoredFile;
 
         if (record.cachedView?.rows && record.cachedView?.headers) {
           const kinds =
             record.cachedView.headerKinds ?? record.cachedView.headers.map(() => 'general' as const);
-          const cleaned = stripEmptyColumns(
-            record.cachedView.headers,
-            record.cachedView.rows,
-            kinds
-          );
-          const restoredIndex = buildSearchIndex(cleaned.rows, cleaned.headerKinds);
+          const restoredIndex = buildSearchIndex(record.cachedView.rows, kinds);
           applyParsedView(
             {
               ...record.cachedView,
-              headers: cleaned.headers,
-              rows: cleaned.rows,
-              headerKinds: cleaned.headerKinds,
+              headers: record.cachedView.headers,
+              rows: record.cachedView.rows,
+              headerKinds: kinds,
               sheetNames: record.cachedView.sheetNames ?? [record.cachedView.sheetName],
             },
             restoredIndex,
@@ -373,7 +432,9 @@ export default function App() {
           return;
         }
 
-        await processFile(restoredFile, null, true);
+        if (restoredFile) {
+          await processFile(restoredFile, null, true);
+        }
       } catch (err) {
         clearCrashGuard();
         console.warn('تعذرت استعادة الملف المحفوظ:', err);
@@ -499,49 +560,110 @@ export default function App() {
   );
   const deferredQuery = useDeferredValue(normalizedQuery);
 
-  const filteredIndices = useMemo(() => {
+  const filteredIndices = useMemo<number[] | null>(() => {
     const total = rows.length;
     if (total === 0) return [];
-
     if (!deferredQuery) {
-      const all = new Array<number>(total);
-      for (let i = 0; i < total; i += 1) {
-        all[i] = i;
-      }
-      return all;
+      searchCacheRef.current = null;
+      return null;
     }
 
     const result: number[] = [];
+    const cache = searchCacheRef.current;
+    const canNarrowFromCache =
+      cache !== null &&
+      cache.rowsRef === rows &&
+      cache.query.length >= 2 &&
+      deferredQuery.startsWith(cache.query);
+
     if (searchIndex.length === total) {
-      for (let i = 0; i < total; i += 1) {
-        if (searchIndex[i].includes(deferredQuery)) {
-          result.push(i);
+      if (canNarrowFromCache) {
+        const subset = cache.indices;
+        for (let k = 0; k < subset.length; k += 1) {
+          const rowIdx = subset[k];
+          if (searchIndex[rowIdx].includes(deferredQuery)) {
+            result.push(rowIdx);
+          }
+        }
+      } else {
+        for (let i = 0; i < total; i += 1) {
+          if (searchIndex[i].includes(deferredQuery)) {
+            result.push(i);
+          }
         }
       }
     } else {
-      for (let i = 0; i < total; i += 1) {
-        if (rowMatchesQuery(rows[i], headerKinds, deferredQuery)) {
-          result.push(i);
+      const queryHasDigits = /\d/.test(deferredQuery);
+      const checkDate = /[\d/\-.]/.test(deferredQuery);
+      const queryHasComma = deferredQuery.includes(',');
+      if (canNarrowFromCache) {
+        const subset = cache.indices;
+        for (let k = 0; k < subset.length; k += 1) {
+          const rowIdx = subset[k];
+          if (
+            rowMatchesQuery(
+              rows[rowIdx],
+              headerKinds,
+              deferredQuery,
+              queryHasDigits,
+              checkDate,
+              queryHasComma
+            )
+          ) {
+            result.push(rowIdx);
+          }
+        }
+      } else {
+        for (let i = 0; i < total; i += 1) {
+          if (
+            rowMatchesQuery(
+              rows[i],
+              headerKinds,
+              deferredQuery,
+              queryHasDigits,
+              checkDate,
+              queryHasComma
+            )
+          ) {
+            result.push(i);
+          }
         }
       }
     }
+
+    searchCacheRef.current = {rowsRef: rows, query: deferredQuery, indices: result};
     return result;
   }, [deferredQuery, headerKinds, rows, searchIndex]);
+
+  const filteredCount = filteredIndices ? filteredIndices.length : rows.length;
 
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
   }, [deferredQuery, sheetName]);
 
-  const renderedIndices = useMemo(
-    () => filteredIndices.slice(0, visibleCount),
-    [filteredIndices, visibleCount]
-  );
+  const renderedIndices = useMemo(() => {
+    if (filteredIndices) {
+      return filteredIndices.slice(0, visibleCount);
+    }
+    const limit = Math.min(visibleCount, rows.length);
+    const slice = new Array<number>(limit);
+    for (let i = 0; i < limit; i += 1) {
+      slice[i] = i;
+    }
+    return slice;
+  }, [filteredIndices, rows.length, visibleCount]);
 
   const titleColumnIndex = useMemo(() => findTitleColumnIndex(headers), [headers]);
 
+  const baseSummaryStats = useMemo(
+    () => computeSummaryStats(headers, rows, null),
+    [headers, rows]
+  );
+
   const summaryStats = useMemo(
-    () => computeSummaryStats(headers, rows, filteredIndices),
-    [headers, rows, filteredIndices]
+    () =>
+      filteredIndices === null ? baseSummaryStats : computeSummaryStats(headers, rows, filteredIndices),
+    [baseSummaryStats, filteredIndices, headers, rows]
   );
 
   const fileMetaText = useMemo(
@@ -633,7 +755,7 @@ export default function App() {
   }, [capturePreview, showToast]);
 
   const isEmptySheet = headers.length === 0 || rows.length === 0;
-  const showEmptyRow = isEmptySheet || filteredIndices.length === 0;
+  const showEmptyRow = isEmptySheet || filteredCount === 0;
 
   return (
     <div className="app-shell">
@@ -812,6 +934,18 @@ export default function App() {
                 <span>إرفاق ملف الإكسل</span>
               </button>
 
+              {savedResumeName && (
+                <button
+                  className="button button-outline"
+                  id="resumeSavedFile"
+                  type="button"
+                  disabled={isReading}
+                  onClick={restoreSavedFile}
+                >
+                  استعادة: {savedResumeName}
+                </button>
+              )}
+
               {!isInstalled && (
                 <button
                   className="button button-outline button-primary install-app"
@@ -948,7 +1082,7 @@ export default function App() {
                 )}
                 <span className="results-count" id="resultsCount">
                   {normalizedQuery
-                    ? `${formatNumber(filteredIndices.length)} نتيجة`
+                    ? `${formatNumber(filteredCount)} نتيجة`
                     : `${formatNumber(rows.length)} صف`}
                 </span>
               </div>
@@ -1085,13 +1219,13 @@ export default function App() {
 
             <div className="table-footer">
               <span id="pageStatus">
-                {filteredIndices.length > PAGE_SIZE
+                {filteredCount > PAGE_SIZE
                   ? `عرض ${formatNumber(renderedIndices.length)} من ${formatNumber(
-                      filteredIndices.length
+                      filteredCount
                     )} صف`
                   : ''}
               </span>
-              {renderedIndices.length < filteredIndices.length && (
+              {renderedIndices.length < filteredCount && (
                 <button
                   className="button button-outline load-more"
                   id="loadMore"

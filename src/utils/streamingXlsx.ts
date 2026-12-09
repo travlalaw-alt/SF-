@@ -5,6 +5,7 @@ import {
   type CellValue,
   type ColumnKind,
   type ParsedSheetView,
+  type SliceableSource,
 } from './excelParser';
 
 interface ZipEntry {
@@ -25,7 +26,11 @@ function yieldToMain(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-async function readSliceArrayBuffer(blob: Blob, start: number, end: number): Promise<ArrayBuffer> {
+async function readSliceArrayBuffer(
+  blob: SliceableSource | Blob,
+  start: number,
+  end: number
+): Promise<ArrayBuffer> {
   const slice = blob.slice(start, end);
   if (typeof slice.arrayBuffer === 'function') {
     try {
@@ -38,7 +43,7 @@ async function readSliceArrayBuffer(blob: Blob, start: number, end: number): Pro
     }
   }
   return new Promise((resolve, reject) => {
-    if (typeof FileReader === 'undefined') {
+    if (typeof FileReader === 'undefined' || !(slice instanceof Blob)) {
       reject(new Error('FileReader unavailable'));
       return;
     }
@@ -85,10 +90,18 @@ function decodeXmlEntities(str: string): string {
   });
 }
 
+const attrRegexCache = new Map<string, RegExp>();
+
 function extractAttr(tag: string, attrName: string): string | null {
-  const re = new RegExp(`(?:^|\\s)(?:\\w+:)?${attrName}=(["'])([^"']*)\\1`);
+  let re = attrRegexCache.get(attrName);
+  if (!re) {
+    re = new RegExp(`(?:^|\\s)(?:\\w+:)?${attrName}=(["'])([^"']*)\\1`);
+    attrRegexCache.set(attrName, re);
+  }
   const match = tag.match(re);
-  return match ? decodeXmlEntities(match[2]) : null;
+  if (!match) return null;
+  const raw = match[2];
+  return raw.includes('&') ? decodeXmlEntities(raw) : raw;
 }
 
 function parseColIndex(ref: string): number {
@@ -106,7 +119,7 @@ function parseColIndex(ref: string): number {
   return col - 1;
 }
 
-async function readZipDirectory(file: Blob): Promise<Map<string, ZipEntry> | null> {
+async function readZipDirectory(file: SliceableSource | Blob): Promise<Map<string, ZipEntry> | null> {
   if (file.size < 22) return null;
 
   const tailLen = Math.min(file.size, 65557);
@@ -201,7 +214,7 @@ function findZipEntry(entries: Map<string, ZipEntry>, targetPath: string): ZipEn
 }
 
 async function streamZipEntry(
-  file: Blob,
+  file: SliceableSource | Blob,
   entry: ZipEntry,
   onChunk: (chunk: Uint8Array, isFinal: boolean) => Promise<void> | void
 ): Promise<void> {
@@ -257,7 +270,7 @@ async function streamZipEntry(
   }
 }
 
-async function readZipEntryText(file: Blob, entry: ZipEntry): Promise<string> {
+async function readZipEntryText(file: SliceableSource | Blob, entry: ZipEntry): Promise<string> {
   const decoder = new TextDecoder('utf-8');
   let out = '';
   await streamZipEntry(file, entry, (chunk, final) => {
@@ -326,7 +339,7 @@ function extractTextRunsFromXml(xmlFragment: string): string {
   return combined;
 }
 
-async function streamSharedStrings(file: Blob, entry: ZipEntry): Promise<string[]> {
+async function streamSharedStrings(file: SliceableSource | Blob, entry: ZipEntry): Promise<string[]> {
   const strings: string[] = [];
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
@@ -523,7 +536,7 @@ function parseRowXmlIntoDenseRow(
 }
 
 export async function tryParseStreamingXlsx(
-  file: Blob,
+  file: SliceableSource | Blob,
   targetSheet: string | null = null
 ): Promise<{view: ParsedSheetView; searchIndex: string[]} | null> {
   try {
@@ -770,7 +783,7 @@ function detectCsvEncoding(head: Uint8Array): 'utf-16le' | 'utf-16be' | 'utf-8' 
 }
 
 export async function tryParseStreamingCsv(
-  file: Blob,
+  file: SliceableSource | Blob,
   fileName: string
 ): Promise<{view: ParsedSheetView; searchIndex: string[]} | null> {
   try {

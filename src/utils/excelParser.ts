@@ -166,24 +166,51 @@ function extractDenseCellValue(cell: DenseCell): CellValue {
 const NEEDS_NFKC_RE = /[^\u0020-\u007E\u0621-\u064A\s]/;
 const HAS_UPPER_RE = /[A-Z\u00C0-\u024F]/;
 const QUERY_DATE_HINT_RE = /[\d/\-.]/;
+const QUERY_HAS_DIGIT_RE = /\d/;
 export const SEARCH_INDEX_ROW_LIMIT = 40000;
 
 export function rowMatchesQuery(
   row: CellValue[],
   headerKinds: ColumnKind[],
-  normalizedQuery: string
+  normalizedQuery: string,
+  queryHasDigits = QUERY_HAS_DIGIT_RE.test(normalizedQuery),
+  checkDate = QUERY_DATE_HINT_RE.test(normalizedQuery),
+  queryHasComma = normalizedQuery.includes(',')
 ): boolean {
   if (!normalizedQuery) return true;
-  const checkDate = QUERY_DATE_HINT_RE.test(normalizedQuery);
-  const queryHasComma = normalizedQuery.includes(',');
 
   for (let j = 0; j < row.length; j += 1) {
     const val = row[j];
     if (val === null || val === undefined || val === '') continue;
 
-    const kind = headerKinds[j] ?? 'general';
+    if (typeof val === 'string') {
+      if (val.includes(normalizedQuery)) return true;
+      const hasArabicDigits = ARABIC_OR_PERSIAN_DIGIT_RE.test(val);
+      const needsNfkc = NEEDS_NFKC_RE.test(val);
+      const hasUpper = HAS_UPPER_RE.test(val);
+      if (hasArabicDigits || needsNfkc || hasUpper) {
+        const base = hasArabicDigits ? normalizeDigits(val) : val;
+        const norm = needsNfkc ? base.normalize('NFKC') : base;
+        const lower = hasUpper ? norm.toLowerCase() : norm;
+        if (lower.includes(normalizedQuery)) return true;
+      }
+      const kind = headerKinds[j] ?? 'general';
+      if (checkDate && kind === 'date') {
+        if (formatExcelDate(val).includes(normalizedQuery)) return true;
+      }
+      if (queryHasComma && kind === 'amount') {
+        const numeric = (hasArabicDigits ? normalizeDigits(val) : val).trim().replace(/[,$\s]/g, '');
+        if (numeric && /^[-+]?\d+(\.\d+)?$/.test(numeric)) {
+          if (formatNumber(Number(numeric), true).includes(normalizedQuery)) return true;
+        }
+      }
+      continue;
+    }
+
     if (typeof val === 'number') {
-      if (String(val).includes(normalizedQuery)) return true;
+      if (!queryHasDigits && !checkDate) continue;
+      if (queryHasDigits && String(val).includes(normalizedQuery)) return true;
+      const kind = headerKinds[j] ?? 'general';
       if (queryHasComma && kind === 'amount' && (val >= 1000 || val <= -1000)) {
         if (formatNumber(val, true).includes(normalizedQuery)) return true;
       }
@@ -193,23 +220,7 @@ export function rowMatchesQuery(
       continue;
     }
 
-    if (typeof val === 'string') {
-      const base = ARABIC_OR_PERSIAN_DIGIT_RE.test(val) ? normalizeDigits(val) : val;
-      const norm = NEEDS_NFKC_RE.test(base) ? base.normalize('NFKC') : base;
-      const lower = HAS_UPPER_RE.test(norm) ? norm.toLowerCase() : norm;
-      if (lower.includes(normalizedQuery)) return true;
-      if (checkDate && kind === 'date') {
-        if (formatExcelDate(val).includes(normalizedQuery)) return true;
-      }
-      if (queryHasComma && kind === 'amount') {
-        const numeric = base.trim().replace(/[,$\s]/g, '');
-        if (numeric && /^[-+]?\d+(\.\d+)?$/.test(numeric)) {
-          if (formatNumber(Number(numeric), true).includes(normalizedQuery)) return true;
-        }
-      }
-      continue;
-    }
-
+    const kind = headerKinds[j] ?? 'general';
     const token = buildSearchToken(val, kind);
     if (token && token.normalize('NFKC').toLowerCase().includes(normalizedQuery)) {
       return true;
@@ -544,7 +555,16 @@ export class PasswordRequiredError extends Error {
   }
 }
 
-export async function readFileAsArrayBuffer(file: File): Promise<ArrayBuffer> {
+export interface SliceableSource {
+  readonly size: number;
+  readonly name: string;
+  readonly type?: string;
+  readonly lastModified?: number;
+  slice(start?: number, end?: number): Blob | {arrayBuffer(): Promise<ArrayBuffer>};
+  arrayBuffer(): Promise<ArrayBuffer>;
+}
+
+export async function readFileAsArrayBuffer(file: SliceableSource): Promise<ArrayBuffer> {
   if (typeof file.arrayBuffer === 'function') {
     try {
       const buf = await file.arrayBuffer();
@@ -557,7 +577,7 @@ export async function readFileAsArrayBuffer(file: File): Promise<ArrayBuffer> {
   }
 
   return new Promise((resolve, reject) => {
-    if (typeof FileReader === 'undefined') {
+    if (typeof FileReader === 'undefined' || !(file instanceof Blob)) {
       reject(new Error('قراءة الملفات غير مدعومة في هذا المتصفح.'));
       return;
     }
@@ -711,7 +731,7 @@ export function isDebtHighlightColumn(header: string): boolean {
 export function computeSummaryStats(
   headers: string[],
   rows: CellValue[][],
-  filteredIndices: number[]
+  filteredIndices: number[] | null
 ): SummaryStat[] {
   const definitions = [
     {title: 'الديون الحالية', pattern: CURRENT_DEBT_PATTERN},
@@ -719,20 +739,23 @@ export function computeSummaryStats(
   ];
 
   const stats: SummaryStat[] = [];
+  const count = filteredIndices ? filteredIndices.length : rows.length;
   for (const def of definitions) {
     const colIndex = headers.findIndex((h) => def.pattern.test(h));
     if (colIndex < 0) continue;
 
     let sum = 0;
-    for (let i = 0; i < filteredIndices.length; i += 1) {
-      const row = rows[filteredIndices[i]];
+    for (let i = 0; i < count; i += 1) {
+      const row = filteredIndices ? rows[filteredIndices[i]] : rows[i];
       const raw = row?.[colIndex];
-      const num =
-        typeof raw === 'number'
-          ? raw
-          : Number(normalizeDigits(String(raw ?? '')).replace(/[,$\s]/g, ''));
-      if (Number.isFinite(num)) {
-        sum += num;
+      if (typeof raw === 'number') {
+        if (Number.isFinite(raw)) sum += raw;
+      } else if (typeof raw === 'string' && raw !== '') {
+        const clean = ARABIC_OR_PERSIAN_DIGIT_RE.test(raw) ? normalizeDigits(raw) : raw;
+        const num = Number(clean.replace(/[,$\s]/g, ''));
+        if (Number.isFinite(num)) {
+          sum += num;
+        }
       }
     }
 

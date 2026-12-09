@@ -14,6 +14,14 @@ const hasNativeBridge = Boolean(
 );
 
 if ('serviceWorker' in navigator && !hasNativeBridge) {
+  const hadController = Boolean(navigator.serviceWorker.controller);
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (hadController && !reloaded) {
+      reloaded = true;
+      window.location.reload();
+    }
+  });
   registerSW({immediate: true});
 }
 
